@@ -92,10 +92,31 @@ class T(unittest.TestCase):
 
     def test_cleanup(self):
         ck = Fake()
-        ck.put("ChatMessage", "old", "_1", NOW - 31 * DAY); ck.put("ChatMessage", "new", "_1", NOW - 29 * DAY)
+        ck.put("ChatMessage", "old", "_1", NOW - 366 * DAY); ck.put("ChatMessage", "new", "_1", NOW - 29 * DAY)
         ck.put("ChatPresence", "gone", "_1", NOW - 9 * DAY, mod=NOW - 2 * DAY)
         ck.put("ChatPresence", "here", "_2", NOW - 9 * DAY, mod=NOW - 1000)
         self.run_(ck); self.assertEqual(set(ck.r), {"new", "here"})
+
+    def test_cleanup_terms(self):
+        ck = Fake()
+        ck.put("ChatMessage", "m-old", "_1", NOW - 366 * DAY); ck.put("ChatMessage", "m-new", "_1", NOW - 364 * DAY)
+        ck.put("ChatReaction", "r-old", "_1", NOW - 366 * DAY); ck.put("ChatReaction", "r-new", "_1", NOW - 364 * DAY)
+        ck.put("ChatReport", "p-old", "_1", NOW - 31 * DAY, message="x"); ck.put("ChatReport", "p-new", "_1", NOW - 29 * DAY, message="x")
+        self.run_(ck); self.assertEqual(set(ck.r), {"m-new", "r-new", "p-new"})
+
+    def test_old_promise(self):
+        ck = Fake(); m.OLD_PROMISE_UNTIL_MS = NOW - 10 * DAY
+        try:
+            ck.put("ChatMessage", "before-31", "_1", NOW - 31 * DAY)   # written under the 30-day promise
+            ck.put("ChatMessage", "before-29", "_1", NOW - 29 * DAY)
+            ck.put("ChatMessage", "after-5", "_1", NOW - 5 * DAY)
+            self.run_(ck)
+            self.assertEqual(set(ck.r), {"before-29", "after-5"})
+            ck.put("ChatMessage", "after-6", "_1", NOW - 6 * DAY)
+            self.run_(ck, now=NOW + 200 * DAY)                           # 205 days later: only the new term
+            self.assertEqual(set(ck.r), {"after-5", "after-6"})
+        finally:
+            m.OLD_PROMISE_UNTIL_MS = None
 
     def test_message_already_gone(self):
         ck = Fake(); chat(ck, "a", "_bad", ["_1", "_2", "_3"]); del ck.r["a"]

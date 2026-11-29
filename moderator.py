@@ -5,7 +5,9 @@ Uses the CloudKit server-to-server keys. Their user has the Moderator role in bo
 Rules (docs/CHAT-SERVER.md, section 5):
   1. A message reported by 3+ different people (its author does not count) -> deleted.
   2. A person with 3+ messages deleted by rule 1 in 7 days -> ChatBan for 7 days.
-  3. Messages, reactions and reports older than 30 days -> deleted.
+  3. Messages and reactions older than MESSAGE_KEEP_DAYS (365) -> deleted. Reports (including this
+     job's own "removed" notes) older than REPORT_KEEP_DAYS (30) -> deleted. The Privacy Policy on
+     heliotide.app states these terms: change both together (idea 218).
   4. ChatPresence ("here now" marks) not touched for 1 day -> deleted.
 
 Memory for rule 2: before a message is deleted, this job writes its own ChatReport record
@@ -26,7 +28,11 @@ CONTAINER = "iCloud.dev.spacecast.app"
 REPORTS_TO_DELETE = 3
 DELETES_TO_BAN = 3
 BAN_DAYS = 7
-KEEP_DAYS = 30
+MESSAGE_KEEP_DAYS = 365   # chat messages and reactions (idea 218: rooms must not look empty)
+REPORT_KEEP_DAYS = 30     # reports: private, only needed for rules 1 and 2
+# Records created before this time (ms) keep the old 30-day promise; None = the new term for all.
+OLD_PROMISE_UNTIL_MS = None
+OLD_PROMISE_DAYS = 30
 PRESENCE_DAYS = 1
 DAY_MS = 86_400_000
 
@@ -137,6 +143,14 @@ def text(v):
     return {"value": v, "type": "STRING"}
 
 
+def message_cutoff(now):
+    """Messages and reactions created before this time (ms) are deleted."""
+    cut = now - MESSAGE_KEEP_DAYS * DAY_MS
+    if OLD_PROMISE_UNTIL_MS:
+        cut = max(cut, min(now - OLD_PROMISE_DAYS * DAY_MS, OLD_PROMISE_UNTIL_MS))
+    return cut
+
+
 def moderate(ck, now, apply):
     """One pass over one environment. Returns counts (safe to print)."""
     c = collections.OrderedDict()
@@ -193,11 +207,11 @@ def moderate(ck, now, apply):
                 "user": text(author), "until": {"value": now + BAN_DAYS * DAY_MS, "type": "TIMESTAMP"}})
 
     # 3 and 4. Old records.
-    for rtype, f, days in (("ChatMessage", "createdTimestamp", KEEP_DAYS),
-                           ("ChatReaction", "createdTimestamp", KEEP_DAYS),
-                           ("ChatReport", "createdTimestamp", KEEP_DAYS),
-                           ("ChatPresence", "modifiedTimestamp", PRESENCE_DAYS)):
-        names = [r["recordName"] for r in ck.query(rtype, [before(f, now - days * DAY_MS)])]
+    for rtype, f, cut in (("ChatMessage", "createdTimestamp", message_cutoff(now)),
+                          ("ChatReaction", "createdTimestamp", message_cutoff(now)),
+                          ("ChatReport", "createdTimestamp", now - REPORT_KEEP_DAYS * DAY_MS),
+                          ("ChatPresence", "modifiedTimestamp", now - PRESENCE_DAYS * DAY_MS)):
+        names = [r["recordName"] for r in ck.query(rtype, [before(f, cut)])]
         c["old " + rtype] = len(names)
         if apply and names:
             done, refused = ck.delete(rtype, names)
