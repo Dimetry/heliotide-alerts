@@ -10,6 +10,7 @@ Standard library only. The CloudKit request is signed with `openssl` (installed 
 
 Record fields:
   kind   one of: storm, flare, radiation, wind (worldwide), nearby, aurora (by area)
+  level  strength; for aurora the chance band 80 / 50 / 30 / 10 (idea 230)
   title  short line for the notification
   body   one plain sentence
   cells  ["global"] for worldwide events, or the 5° x 5° grid cells the event can affect
@@ -202,25 +203,86 @@ def storm_now():
     return bool(rows) and float(rows[-1].get("estimated_kp") or 0) >= 5
 
 
-def aurora():
-    """During a storm: one record per hemisphere. Zones by chance: zone1 50%+, zone2 30%+, zone3 10%+."""
-    if not storm_now():
-        return []
-    grid = get_json(f"{SWPC}/json/ovation_aurora_latest.json")["coordinates"]
-    half = "am" if NOW.hour < 12 else "pm"
-    events = []
-    for name, north in (("north", True), ("south", False)):
-        best = {}
-        for lon, lat, p in grid:
-            if (lat >= 0) == north and p >= 10:
-                c = cell(lat, lon)
-                best[c] = max(best.get(c, 0), p)
-        if not best:
+# Aurora (idea 230). Bands of 10 %, so the title is close to the real chance; `level` = the band's lower bound,
+# so the app's choices (10 / 30 / 50 / 80 %, AlertTopic.aurora levels) still compare with `level >=`.
+AURORA_BANDS = (90, 80, 70, 60, 50, 40, 30, 20, 10)
+AURORA_RESEND_HOURS = 12      # one push per cell per night, unless the chance moves to a higher band
+AURORA_DARK_SUN = -6          # the Sun this many degrees below the horizon or lower = dark enough (end of civil dusk)
+AURORA_NEEDS_STORM = False    # before idea 230: only during Kp 5+. Now the person's own chance decides.
+
+
+def sun_elevation(lat, lon, when):
+    """Degrees of the Sun above the horizon (NOAA's short formula, good to about 1 degree)."""
+    d = (when - dt.datetime(2000, 1, 1, 12, tzinfo=dt.timezone.utc)).total_seconds() / 86400
+    g = math.radians((357.529 + 0.98560028 * d) % 360)
+    q = (280.459 + 0.98564736 * d) % 360
+    ecl_lon = math.radians(q + 1.915 * math.sin(g) + 0.020 * math.sin(2 * g))
+    eps = math.radians(23.439 - 0.00000036 * d)
+    dec = math.asin(math.sin(eps) * math.sin(ecl_lon))
+    ra = math.degrees(math.atan2(math.cos(eps) * math.sin(ecl_lon), math.cos(ecl_lon))) % 360
+    gmst = (280.46061837 + 360.98564736629 * d) % 360
+    hour_angle = math.radians((gmst + lon - ra + 540) % 360 - 180)
+    la = math.radians(lat)
+    return math.degrees(math.asin(math.sin(la) * math.sin(dec) + math.cos(la) * math.cos(dec) * math.cos(hour_angle)))
+
+
+def aurora_cells(grid):
+    """cell -> (chance, overhead). Same look as the app's Aurora card (SpaceData.auroraChance): the best OVATION
+    value at the place and up to 5 degrees toward the pole, 4 degrees east and west. `overhead`: the best value is
+    within 1 degree of the place, so people should look up; otherwise toward the pole."""
+    out = {}
+    for lon, lat, p in grid:
+        if p < AURORA_BANDS[-1] or lat == 0:
             continue
-        zones = [sorted(c for c, p in best.items() if p >= t) for t in (50, 30, 10)]
-        events.append(Event(f"aurora-{name}-{NOW:%Y%m%d}-{half}", "aurora", "Aurora possible tonight",
-                            f"Look {name} after dark, away from city lights. Best if the sky is clear.",
-                            NOW, zones=zones))
+        lon, lat = int(lon) % 360, int(lat)
+        pole = 1 if lat > 0 else -1
+        for d_lat in range(0, 6):
+            here_lat = lat - pole * d_lat          # places equatorward of this point see it toward the pole
+            if abs(here_lat) > 89:
+                continue
+            for d_lon in range(-4, 5):
+                c = cell(here_lat, ((lon + d_lon + 180) % 360) - 180)
+                best = out.get(c)
+                if best is None or p > best[0] or (p == best[0] and d_lat <= 1 and not best[1]):
+                    out[c] = (p, d_lat <= 1)
+    return out
+
+
+def aurora_text(band, overhead, north):
+    """Rule-based push text (draft, needs Dima's OK). Dima, 2026-11-28: the chance goes in the title; the text says
+    only where to look. "80%" = the band's lower bound (the chance where you are is 80 to 89 %); approved by Dima 2026-11-28."""
+    where = "Look up" if overhead else f"Look {'north' if north else 'south'}"
+    return (f"Aurora tonight: {band}% chance", f"{where}, away from city lights, if the sky is clear.")
+
+
+def aurora(grid=None, now=None, sent_cells=None):
+    """One record per hemisphere, chance band and direction, only for cells where it is dark now. `level` = the band;
+    zone3 = every cell of the record; zone2 / zone1 also, when the band is 30+ / 50+ (so apps from before idea 230,
+    which subscribe to zone3 / zone2 / zone1 for 10 / 30 / 50 %, keep working)."""
+    now = now or NOW
+    if AURORA_NEEDS_STORM and not storm_now():
+        return []
+    grid = grid if grid is not None else get_json(f"{SWPC}/json/ovation_aurora_latest.json")["coordinates"]
+    sent_cells = sent_cells if sent_cells is not None else {}
+    groups = {}
+    for c, (p, overhead) in aurora_cells(grid).items():
+        band = next(b for b in AURORA_BANDS if p >= b)
+        la, lo = (int(x) for x in c.split("_"))
+        if sun_elevation((la + 0.5) * CELL_DEG, (lo + 0.5) * CELL_DEG, now) > AURORA_DARK_SUN:
+            continue
+        last = sent_cells.get(c)
+        if last and band <= last[1] and now - dt.datetime.fromisoformat(last[0]) < dt.timedelta(hours=AURORA_RESEND_HOURS):
+            continue
+        groups.setdefault((la >= 0, band, overhead), []).append(c)
+    events = []
+    for (north, band, overhead), cells in sorted(groups.items()):
+        cells.sort()
+        title, body = aurora_text(band, overhead, north)
+        zones = [cells if band >= 50 else [], cells if band >= 30 else [], cells]
+        e = Event(f"aurora-{'north' if north else 'south'}-{band}-{'up' if overhead else 'pole'}-{now:%Y%m%d%H%M}",
+                  "aurora", title, body, now, level=band, zones=zones)
+        e.aurora_cells = (cells, band)
+        events.append(e)
     return events
 
 
@@ -396,13 +458,13 @@ def main():
         sys.exit(0 if ok else 1)
 
     events, failed = [], []
+    state = load_state()
     for source in (noaa_alerts, fast_wind, aurora, quakes, gdacs, tsunami):
         try:
-            events += source()
+            events += source(sent_cells=state.setdefault("aurora", {})) if source is aurora else source()
         except Exception as ex:  # one broken source must not stop the others
             failed.append(f"{source.__name__}: {ex}")
 
-    state = load_state()
     sent = state.setdefault("sent", {})
     new = [e for e in events if e.key not in sent]
     print(f"{len(events)} current events, {len(new)} new" + (f"; failed sources: {failed}" if failed else ""))
@@ -414,6 +476,8 @@ def main():
         # First run: remember what is already going on, alert only on what comes after.
         for e in new:
             sent[e.key] = NOW.isoformat(timespec="seconds")
+            for c in getattr(e, "aurora_cells", ([], 0))[0]:
+                state["aurora"][c] = [NOW.isoformat(timespec="seconds"), e.aurora_cells[1]]
         state["seeded"] = True
         print(f"first run: {len(new)} existing events remembered, nothing sent")
     else:
@@ -423,10 +487,15 @@ def main():
                 continue
             if cloudkit_create(e):
                 sent[e.key] = NOW.isoformat(timespec="seconds")
+                if hasattr(e, "aurora_cells"):   # remember which cells heard about the aurora, and at which band
+                    for c in e.aurora_cells[0]:
+                        state["aurora"][c] = [NOW.isoformat(timespec="seconds"), e.aurora_cells[1]]
 
     # Forget keys after 30 days (events end long before that).
     limit = NOW - dt.timedelta(days=30)
     state["sent"] = {k: v for k, v in sent.items() if dt.datetime.fromisoformat(v) > limit}
+    day = NOW - dt.timedelta(hours=AURORA_RESEND_HOURS)
+    state["aurora"] = {c: v for c, v in state.get("aurora", {}).items() if dt.datetime.fromisoformat(v[0]) > day}
     if live or "--save" in args:
         save_state(state)
     if failed:
