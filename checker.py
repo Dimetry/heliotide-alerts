@@ -206,7 +206,9 @@ def storm_now():
 # Aurora (idea 230). Bands of 10 %, so the title is close to the real chance; `level` = the band's lower bound,
 # so the app's choices (10 / 30 / 50 / 80 %, AlertTopic.aurora levels) still compare with `level >=`.
 AURORA_BANDS = (90, 80, 70, 60, 50, 40, 30, 20, 10)
-AURORA_RESEND_HOURS = 12      # one push per cell per night, unless the chance moves to a higher band
+AURORA_RESEND_HOURS = 12      # one push per cell per night, unless the chance passes a higher choice in the app
+AURORA_STEPS = (10, 30, 50, 80)   # the app's choices (old apps: 10 / 30 / 50). A rise 30 -> 40 is no new push,
+                                  # 40 -> 50 is: each person gets at most one push per choice they passed (2026-12-02)
 AURORA_DARK_SUN = -6          # the Sun this many degrees below the horizon or lower = dark enough (end of civil dusk)
 AURORA_NEEDS_STORM = False    # before idea 230: only during Kp 5+. Now the person's own chance decides.
 
@@ -248,6 +250,11 @@ def aurora_cells(grid):
     return out
 
 
+def aurora_step(band):
+    """The highest app choice this band reaches (10 / 30 / 50 / 80)."""
+    return max(x for x in AURORA_STEPS if band >= x)
+
+
 def aurora_text(band, overhead, north):
     """Rule-based push text (draft, needs Dima's OK). Dima, 2026-11-28: the chance goes in the title; the text says
     only where to look. "80%" = the band's lower bound (the chance where you are is 80 to 89 %); approved by Dima 2026-11-28."""
@@ -271,7 +278,7 @@ def aurora(grid=None, now=None, sent_cells=None):
         if sun_elevation((la + 0.5) * CELL_DEG, (lo + 0.5) * CELL_DEG, now) > AURORA_DARK_SUN:
             continue
         last = sent_cells.get(c)
-        if last and band <= last[1] and now - dt.datetime.fromisoformat(last[0]) < dt.timedelta(hours=AURORA_RESEND_HOURS):
+        if last and aurora_step(band) <= aurora_step(last[1]) and now - dt.datetime.fromisoformat(last[0]) < dt.timedelta(hours=AURORA_RESEND_HOURS):
             continue
         groups.setdefault((la >= 0, band, overhead), []).append(c)
     events = []
@@ -380,12 +387,21 @@ def fields(event):
 
 
 def cloudkit_create(event):
-    """Creates the Alert record in every target environment. True when all have it."""
-    ok = True
+    """Creates the Alert record in every target environment. True when all have it.
+    `event.created_in` = the environments that have it (people there got the push)."""
+    ok, event.created_in = True, set()
     for env, key_id, private_key in targets():
-        if not cloudkit_create_in(event, env, key_id, private_key):
+        if cloudkit_create_in(event, env, key_id, private_key):
+            event.created_in.add(env)
+        else:
             ok = False
     return ok
+
+
+def aurora_delivered(created_in, envs):
+    """Aurora cells count as told when the App Store environment (production) has the record, or, without a production
+    target, any environment. Development alone is not enough: App Store users would wait 12 hours."""
+    return "production" in created_in if "production" in envs else bool(created_in)
 
 
 def cloudkit_create_in(event, env, key_id, private_key):
@@ -487,9 +503,11 @@ def main():
                 continue
             if cloudkit_create(e):
                 sent[e.key] = NOW.isoformat(timespec="seconds")
-                if hasattr(e, "aurora_cells"):   # remember which cells heard about the aurora, and at which band
-                    for c in e.aurora_cells[0]:
-                        state["aurora"][c] = [NOW.isoformat(timespec="seconds"), e.aurora_cells[1]]
+            # Remember which cells heard about the aurora, and at which band, once production has the record even if
+            # development failed: aurora keys hold the minute, so a retry would be a new record and a second push there.
+            if hasattr(e, "aurora_cells") and aurora_delivered(getattr(e, "created_in", set()), [t[0] for t in targets()]):
+                for c in e.aurora_cells[0]:
+                    state["aurora"][c] = [NOW.isoformat(timespec="seconds"), e.aurora_cells[1]]
 
     # Forget keys after 30 days (events end long before that).
     limit = NOW - dt.timedelta(days=30)
