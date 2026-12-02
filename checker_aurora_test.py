@@ -46,5 +46,22 @@ class T(unittest.TestCase):
         lower = {x: [NIGHT.isoformat(), 30] for x in sent}
         self.assertTrue(c.aurora(grid, now=NIGHT + dt.timedelta(hours=1), sent_cells=lower))     # stronger band: again
 
+    def test_resend_only_at_a_new_choice(self):
+        grid = [[210, 66, 45]]
+        cells = {x for e in c.aurora(grid, now=NIGHT, sent_cells={}) for x in e.zones[2]}
+        at30 = {x: [NIGHT.isoformat(), 30] for x in cells}
+        self.assertEqual(c.aurora(grid, now=NIGHT + dt.timedelta(hours=1), sent_cells=at30), [])   # 30 -> 40: no
+        grid = [[210, 66, 55]]
+        self.assertTrue(c.aurora(grid, now=NIGHT + dt.timedelta(hours=1), sent_cells=at30))        # 30 -> 50: yes
+        at80 = {x: [NIGHT.isoformat(), 80] for x in cells}
+        self.assertEqual(c.aurora([[210, 66, 95]], now=NIGHT + dt.timedelta(hours=1), sent_cells=at80), [])  # 80 -> 90: no
+
+    def test_delivered_rule(self):
+        both = ["development", "production"]
+        self.assertTrue(c.aurora_delivered({"production"}, both))       # dev failed: no second push in production
+        self.assertFalse(c.aurora_delivered({"development"}, both))     # prod failed: try again for App Store users
+        self.assertTrue(c.aurora_delivered({"development"}, ["development"]))
+        self.assertFalse(c.aurora_delivered(set(), both))
+
 
 unittest.main()
